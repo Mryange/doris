@@ -86,12 +86,15 @@ struct ZoneMap {
 
     static Status from_proto(const ZoneMapPB& zone_map, const DataTypePtr& data_type,
                              ZoneMap& zone_map_info);
+    static Status from_binary_proto(const SegmentZoneMapPB& zone_map, const DataTypePtr& data_type,
+                                    ZoneMap& zone_map_info);
+    static bool binary_bounds_truncated(const SegmentZoneMapPB& zone_map);
 };
 
 class ZoneMapIndexWriter {
 public:
     static Status create(DataTypePtr data_type, const TabletColumn* column,
-                         std::unique_ptr<ZoneMapIndexWriter>& res);
+                         std::unique_ptr<ZoneMapIndexWriter>& res, bool binary = false);
 
     ZoneMapIndexWriter() = default;
 
@@ -105,6 +108,7 @@ public:
     virtual Status flush() = 0;
 
     virtual Status finish(io::FileWriter* file_writer, ColumnIndexMetaPB* index_meta) = 0;
+    virtual Status finish_binary(io::FileWriter* file_writer, ColumnMetaPB* meta) = 0;
 
     virtual void modify_index_before_flush(ZoneMap& zone_map) = 0;
 
@@ -123,7 +127,7 @@ public:
     using ValType = std::conditional_t<
             is_string_type(Type), StringRef,
             typename StorageTypeTraits<primitive_type_to_storage_field_type(Type)>::StorageType>;
-    explicit TypedZoneMapIndexWriter(DataTypePtr&& data_type);
+    explicit TypedZoneMapIndexWriter(DataTypePtr&& data_type, bool binary = false);
 
     void add_values(const uint8_t* values, size_t count) override;
 
@@ -133,6 +137,7 @@ public:
     Status flush() override;
 
     Status finish(io::FileWriter* file_writer, ColumnIndexMetaPB* index_meta) override;
+    Status finish_binary(io::FileWriter* file_writer, ColumnMetaPB* meta) override;
 
     void modify_index_before_flush(ZoneMap& zone_map) override;
 
@@ -171,6 +176,8 @@ private:
 
     // serialized ZoneMapPB for each data page
     std::vector<std::string> _values;
+    const bool _binary;
+    PageZoneMapPB _binary_pages;
     uint64_t _estimated_size = 0;
 };
 
@@ -182,6 +189,12 @@ public:
         _page_zone_maps_meta.reset(new IndexedColumnMetaPB(page_zone_maps));
     }
 
+    ZoneMapIndexReader(io::FileReaderSPtr file_reader, const PagePointerPB& page_zone_map,
+                       DataTypePtr data_type)
+            : _file_reader(std::move(file_reader)),
+              _binary_page(std::make_unique<PagePointerPB>(page_zone_map)),
+              _binary_data_type(std::move(data_type)) {}
+
     virtual ~ZoneMapIndexReader();
 
     // load all page zone maps into memory
@@ -191,12 +204,21 @@ public:
 
     const std::vector<ZoneMapPB>& page_zone_maps() const { return _page_zone_maps; }
 
-    size_t num_pages() const { return _page_zone_maps.size(); }
+    bool has_binary_zone_maps() const { return _binary_page != nullptr; }
+    size_t num_pages() const {
+        return has_binary_zone_maps() ? _binary_zone_maps.size() : _page_zone_maps.size();
+    }
+    const ZoneMap& get_zone_map(size_t page_id) const {
+        DCHECK_LT(page_id, _binary_zone_maps.size());
+        return _binary_zone_maps[page_id];
+    }
 
 private:
     Status _load(bool use_page_cache, bool kept_in_memory, std::unique_ptr<IndexedColumnMetaPB>,
                  OlapReaderStatistics* index_load_stats, const io::IOContext* io_ctx);
 
+    Status _load_binary(bool use_page_cache, bool kept_in_memory, OlapReaderStatistics* stats,
+                        const io::IOContext* io_ctx);
     int64_t get_metadata_size() const override;
 
 private:
@@ -205,7 +227,10 @@ private:
     io::FileReaderSPtr _file_reader;
     std::unique_ptr<IndexedColumnMetaPB> _page_zone_maps_meta;
     std::vector<ZoneMapPB> _page_zone_maps;
-    int64_t _pb_meta_size {0};
+    std::unique_ptr<PagePointerPB> _binary_page;
+    DataTypePtr _binary_data_type;
+    std::vector<ZoneMap> _binary_zone_maps;
+    int64_t _page_zone_maps_size {0};
 };
 
 } // namespace segment_v2

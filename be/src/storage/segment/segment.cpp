@@ -179,7 +179,7 @@ Status segment_zone_maps_can_answer_agg(Segment* segment, const ReadSchema& sche
         RETURN_IF_ERROR(reader->get_segment_zone_map(&zone_map));
 
         // The zone map gave up its range, so it has no min/max left to answer with.
-        if (zone_map.pass_all) {
+        if (zone_map.pass_all || reader->segment_zone_map_has_truncated_bounds()) {
             *usable = false;
             return Status::OK();
         }

@@ -25,8 +25,11 @@
 #include <vector>
 
 #include "common/consts.h"
+#include "core/data_type/data_type_factory.hpp"
 #include "core/field.h"
 #include "io/fs/local_file_system.h"
+#include "storage/index/zone_map/zone_map_index.h"
+#include "storage/olap_common.h"
 #include "storage/segment/external_col_meta_util.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/vertical_segment_writer.h"
@@ -691,6 +694,72 @@ TEST(ColumnMetaAccessorTest, FooterSizeWithManyColumnsExternalVsInline) {
 
     // External layout should significantly reduce the proto size of the footer.
     EXPECT_LT(external_footer_size, inline_footer_size / 10);
+}
+
+TEST(ColumnMetaAccessorTest, V4BinaryZoneMapRoundTrip) {
+    auto fs = io::global_local_filesystem();
+    ASSERT_TRUE(fs->delete_directory(kTestDir).ok());
+    ASSERT_TRUE(fs->create_directory(kTestDir).ok());
+
+    auto column = std::make_shared<TabletColumn>();
+    column->_unique_id = 0;
+    column->_col_name = "k";
+    column->_type = FieldType::OLAP_FIELD_TYPE_INT;
+    column->_is_key = true;
+    column->_is_nullable = false;
+    column->_length = 4;
+    column->_index_length = 4;
+    auto schema = create_schema({column}, DUP_KEYS);
+    schema->set_storage_format(TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3);
+    schema->set_storage_page_size(4096);
+    VerticalSegmentWriterOptions opts;
+    opts.enable_unique_key_merge_on_write = false;
+
+    constexpr size_t rows = 2500;
+    std::shared_ptr<Segment> segment;
+    std::string path;
+    build_segment(
+            opts, schema, 0, schema, rows,
+            [](size_t row, int, Field& out) {
+                out = Field::create_field<TYPE_INT>(static_cast<int32_t>(row) - 100);
+            },
+            &segment, std::string(kTestDir), &path);
+
+    ASSERT_NE(segment, nullptr);
+    io::FileReaderSPtr reader;
+    ASSERT_TRUE(fs->open_file(path, &reader).ok());
+    SegmentFooterPB footer;
+    ASSERT_TRUE(read_footer_from_file(reader, &footer).ok());
+    ASSERT_EQ(SEGMENT_FOOTER_VERSION_V4, footer.version());
+    ASSERT_EQ(rows, footer.num_rows());
+    ColumnMetaAccessor accessor;
+    ASSERT_TRUE(accessor.init(footer, reader).ok());
+    ColumnMetaPB meta;
+    ASSERT_TRUE(accessor.get_column_meta_by_uid(footer, 0, &meta, nullptr, nullptr).ok());
+    ASSERT_TRUE(meta.has_segment_zone_map());
+    ASSERT_TRUE(meta.has_page_zone_map());
+    for (const auto& index : meta.indexes()) {
+        EXPECT_NE(ZONE_MAP_INDEX, index.type());
+    }
+    const auto type = DataTypeFactory::instance().create_data_type(meta);
+    doris::segment_v2::ZoneMap whole;
+    ASSERT_TRUE(doris::segment_v2::ZoneMap::from_binary_proto(meta.segment_zone_map(), type, whole)
+                        .ok());
+    EXPECT_EQ(-100, whole.min_value.get<TYPE_INT>());
+    EXPECT_EQ(2399, whole.max_value.get<TYPE_INT>());
+    ZoneMapIndexReader zonemaps(reader, meta.page_zone_map(), type);
+    OlapReaderStatistics first_load;
+    ASSERT_TRUE(zonemaps.load(false, false, &first_load).ok());
+    EXPECT_EQ(1, first_load.total_pages_num);
+    ASSERT_EQ(3, zonemaps.num_pages());
+    const auto& page = zonemaps.get_zone_map(1);
+    EXPECT_EQ(924, page.min_value.get<TYPE_INT>());
+    EXPECT_EQ(1947, page.max_value.get<TYPE_INT>());
+
+    OlapReaderStatistics second_load;
+    ASSERT_TRUE(zonemaps.load(false, false, &second_load).ok());
+    EXPECT_EQ(0, second_load.total_pages_num);
+    EXPECT_EQ(&page, &zonemaps.get_zone_map(1));
 }
 
 TEST(ColumnMetaAccessorTest, RowStoreColumnDoesNotUseDictEncoding) {

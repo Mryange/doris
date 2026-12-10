@@ -21,7 +21,9 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <bit>
 #include <limits>
+#include <string_view>
 #include <type_traits>
 
 #include "core/column/column.h"
@@ -32,10 +34,12 @@
 #include "core/string_ref.h"
 #include "core/value/decimalv2_value.h"
 #include "core/value/vdatetime_value.h"
+#include "storage/cache/page_cache.h"
 #include "storage/index/indexed_column_reader.h"
 #include "storage/index/indexed_column_writer.h"
 #include "storage/olap_common.h"
 #include "storage/segment/encoding_info.h"
+#include "storage/segment/page_io.h"
 #include "storage/storage_layout.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/types.h"
@@ -58,6 +62,214 @@ bool is_reversed(const Field& min_value, const Field& max_value, FieldType field
         return min_value.get<TYPE_DOUBLE>() > max_value.get<TYPE_DOUBLE>();
     }
     return false;
+}
+
+Status finish_zone_map(ZoneMap& zone_map_info, std::string_view encoded_max, FieldType field_type) {
+    // A max of all 0xff carries past its first byte and ends up all zero, which stands above
+    // nothing. Give up the range instead of ruling out rows with it.
+    if (!zone_map_info.pass_all && is_string_type(field_type) &&
+        encoded_max.size() == MAX_ZONE_MAP_INDEX_SIZE &&
+        encoded_max.find_first_not_of('\0') == std::string::npos) {
+        zone_map_info.pass_all = true;
+    }
+
+    // NaN and infinity only set the flags below, never min/max, so a page holding nothing
+    // else leaves both at the values add_values() starts from: min = DBL_MAX and
+    // max = -DBL_MAX, neither of which is a value in the page.
+    if (!zone_map_info.pass_all &&
+        is_reversed(zone_map_info.min_value, zone_map_info.max_value, field_type)) {
+        zone_map_info.pass_all = true;
+    }
+
+    if (zone_map_info.has_negative_inf) {
+        if (FieldType::OLAP_FIELD_TYPE_FLOAT == field_type) {
+            static auto constexpr float_neg_inf = -std::numeric_limits<float>::infinity();
+            zone_map_info.min_value = Field::create_field<TYPE_FLOAT>(float_neg_inf);
+        } else if (FieldType::OLAP_FIELD_TYPE_DOUBLE == field_type) {
+            static auto constexpr double_neg_inf = -std::numeric_limits<double>::infinity();
+            zone_map_info.min_value = Field::create_field<TYPE_DOUBLE>(double_neg_inf);
+        } else {
+            return Status::InternalError("invalid zone map with negative Infinity");
+        }
+    }
+
+    if (zone_map_info.has_nan) {
+        if (FieldType::OLAP_FIELD_TYPE_FLOAT == field_type) {
+            static auto constexpr float_nan = std::numeric_limits<float>::quiet_NaN();
+            zone_map_info.max_value = Field::create_field<TYPE_FLOAT>(float_nan);
+        } else if (FieldType::OLAP_FIELD_TYPE_DOUBLE == field_type) {
+            static auto constexpr double_nan = std::numeric_limits<double>::quiet_NaN();
+            zone_map_info.max_value = Field::create_field<TYPE_DOUBLE>(double_nan);
+        } else {
+            return Status::InternalError("invalid zone map with NaN");
+        }
+    } else if (zone_map_info.has_positive_inf) {
+        if (FieldType::OLAP_FIELD_TYPE_FLOAT == field_type) {
+            static auto constexpr float_pos_inf = std::numeric_limits<float>::infinity();
+            zone_map_info.max_value = Field::create_field<TYPE_FLOAT>(float_pos_inf);
+        } else if (FieldType::OLAP_FIELD_TYPE_DOUBLE == field_type) {
+            static auto constexpr double_pos_inf = std::numeric_limits<double>::infinity();
+            zone_map_info.max_value = Field::create_field<TYPE_DOUBLE>(double_pos_inf);
+        } else {
+            return Status::InternalError("invalid zone map with positive Infinity");
+        }
+    }
+    return Status::OK();
+}
+
+constexpr uint8_t FLAG_NULL = 1 << 0;
+constexpr uint8_t FLAG_NOT_NULL = 1 << 1;
+constexpr uint8_t FLAG_PASS_ALL = 1 << 2;
+constexpr uint8_t FLAG_POS_INF = 1 << 3;
+constexpr uint8_t FLAG_NEG_INF = 1 << 4;
+constexpr uint8_t FLAG_NAN = 1 << 5;
+constexpr uint8_t FLAG_TRUNCATED = 1 << 6;
+
+// V4 uses the fixed-width little-endian scalar layouts of the data pages.
+static_assert(std::endian::native == std::endian::little);
+
+bool has_bounds(const ZoneMap& zone_map) {
+    return zone_map.has_not_null && !zone_map.pass_all;
+}
+
+template <PrimitiveType Type>
+uint8_t binary_flags(const ZoneMap& zone_map) {
+    uint8_t flags =
+            (zone_map.has_null ? FLAG_NULL : 0) | (zone_map.has_not_null ? FLAG_NOT_NULL : 0) |
+            (zone_map.pass_all ? FLAG_PASS_ALL : 0) |
+            (zone_map.has_positive_inf ? FLAG_POS_INF : 0) |
+            (zone_map.has_negative_inf ? FLAG_NEG_INF : 0) | (zone_map.has_nan ? FLAG_NAN : 0);
+    if constexpr (is_string_type(Type)) {
+        if (has_bounds(zone_map) &&
+            (zone_map.min_value.get<Type>().size() == MAX_ZONE_MAP_INDEX_SIZE ||
+             zone_map.max_value.get<Type>().size() == MAX_ZONE_MAP_INDEX_SIZE)) {
+            flags |= FLAG_TRUNCATED;
+        }
+    }
+    return flags;
+}
+
+template <PrimitiveType Type>
+void append_binary_bound(const Field& field, bool valid, std::string& out) {
+    if constexpr (is_string_type(Type)) {
+        if (valid) {
+            out.append(field.get<Type>());
+        }
+    } else {
+        using Layout = StorageLayout<primitive_type_to_storage_field_type(Type)>;
+        if (valid) {
+            const auto value = Layout::to_storage(field.get<Type>());
+            out.append(reinterpret_cast<const char*>(&value), sizeof(value));
+        } else {
+            out.append(sizeof(typename Layout::StorageValue), '\0');
+        }
+    }
+}
+
+template <PrimitiveType Type>
+Status decode_binary_bounds(std::string_view min, std::string_view max, const PageZoneMapPB* pages,
+                            size_t page_id, ZoneMap& zone_map) {
+    if constexpr (is_string_type(Type)) {
+        if (pages != nullptr) {
+            const auto& mins = pages->min_offsets();
+            const auto& maxs = pages->max_offsets();
+            const auto count = cast_set<int>(pages->flags().size() + 1);
+            if (mins.size() != count || maxs.size() != count) {
+                return Status::Corruption("Invalid binary zone map offset count");
+            }
+            const auto ordinal = cast_set<int>(page_id);
+            const uint32_t min_start = mins[ordinal];
+            const uint32_t min_end = mins[ordinal + 1];
+            const uint32_t max_start = maxs[ordinal];
+            const uint32_t max_end = maxs[ordinal + 1];
+            if (min_start > min_end || min_end > min.size() || max_start > max_end ||
+                max_end > max.size()) {
+                return Status::Corruption("Invalid binary zone map offsets");
+            }
+            min = min.substr(min_start, min_end - min_start);
+            max = max.substr(max_start, max_end - max_start);
+        }
+        auto make_field = [](std::string_view value) {
+            if constexpr (Type == TYPE_CHAR) {
+                value = value.substr(0, value.find('\0'));
+            }
+            return Field::create_field<Type>(std::string(value));
+        };
+        zone_map.min_value = make_field(min);
+        zone_map.max_value = make_field(max);
+    } else {
+        using Layout = StorageLayout<primitive_type_to_storage_field_type(Type)>;
+        using StorageValue = typename Layout::StorageValue;
+        constexpr size_t width = sizeof(StorageValue);
+        if (pages != nullptr) {
+            if (min.size() != pages->flags().size() * width || min.size() != max.size()) {
+                return Status::Corruption("Invalid binary zone map column width");
+            }
+            min = min.substr(page_id * width, width);
+            max = max.substr(page_id * width, width);
+        }
+        if (min.size() != width || max.size() != width) {
+            return Status::Corruption("Invalid binary zone map bound width");
+        }
+        zone_map.min_value = Field::create_field<Type>(
+                Layout::to_primitive(unaligned_load<StorageValue>(min.data())));
+        zone_map.max_value = Field::create_field<Type>(
+                Layout::to_primitive(unaligned_load<StorageValue>(max.data())));
+    }
+    return finish_zone_map(zone_map, max, primitive_type_to_storage_field_type(Type));
+}
+
+#define APPLY_FOR_PRIMITITYPE(M) \
+    M(TYPE_TINYINT)              \
+    M(TYPE_SMALLINT)             \
+    M(TYPE_INT)                  \
+    M(TYPE_BIGINT)               \
+    M(TYPE_LARGEINT)             \
+    M(TYPE_FLOAT)                \
+    M(TYPE_DOUBLE)               \
+    M(TYPE_CHAR)                 \
+    M(TYPE_DATE)                 \
+    M(TYPE_DATETIME)             \
+    M(TYPE_DATEV2)               \
+    M(TYPE_DATETIMEV2)           \
+    M(TYPE_TIMESTAMP_NS)         \
+    M(TYPE_TIMESTAMPTZ)          \
+    M(TYPE_IPV4)                 \
+    M(TYPE_IPV6)                 \
+    M(TYPE_UUID)                 \
+    M(TYPE_VARCHAR)              \
+    M(TYPE_STRING)               \
+    M(TYPE_DECIMAL32)            \
+    M(TYPE_DECIMAL64)            \
+    M(TYPE_DECIMAL128I)          \
+    M(TYPE_DECIMAL256)
+
+Status decode_binary_zone_map(uint32_t flags, const DataTypePtr& data_type, std::string_view min,
+                              std::string_view max, const PageZoneMapPB* pages, size_t page_id,
+                              ZoneMap& zone_map) {
+    zone_map.has_null = (flags & FLAG_NULL) != 0;
+    zone_map.has_not_null = (flags & FLAG_NOT_NULL) != 0;
+    zone_map.pass_all = (flags & FLAG_PASS_ALL) != 0;
+    zone_map.has_positive_inf = (flags & FLAG_POS_INF) != 0;
+    zone_map.has_negative_inf = (flags & FLAG_NEG_INF) != 0;
+    zone_map.has_nan = (flags & FLAG_NAN) != 0;
+    if (!zone_map.has_not_null) {
+        return Status::OK();
+    }
+    if (zone_map.pass_all) {
+        return finish_zone_map(zone_map, {}, data_type->get_storage_field_type());
+    }
+    switch (data_type->get_primitive_type()) {
+#define M(TYPE) \
+    case TYPE:  \
+        return decode_binary_bounds<TYPE>(min, max, pages, page_id, zone_map);
+        APPLY_FOR_PRIMITITYPE(M)
+        M(TYPE_DECIMALV2)
+        M(TYPE_BOOLEAN)
+#undef M
+    default:
+        return Status::Corruption("Invalid type for binary zone map");
+    }
 }
 
 } // namespace
@@ -101,62 +313,30 @@ Status ZoneMap::from_proto(const ZoneMapPB& zone_map, const DataTypePtr& data_ty
             parse_bound(zone_map.max(), zone_map_info.max_value);
         }
 
-        // A max of all 0xff carries past its first byte and ends up all zero, which stands above
-        // nothing. Give up the range instead of ruling out rows with it.
-        if (!zone_map_info.pass_all && is_string_type(field_type) &&
-            zone_map.max().size() == MAX_ZONE_MAP_INDEX_SIZE &&
-            zone_map.max().find_first_not_of('\0') == std::string::npos) {
-            zone_map_info.pass_all = true;
-        }
-
-        // NaN and infinity only set the flags below, never min/max, so a page holding nothing
-        // else leaves both at the values add_values() starts from: min = DBL_MAX and
-        // max = -DBL_MAX, neither of which is a value in the page.
-        if (!zone_map_info.pass_all &&
-            is_reversed(zone_map_info.min_value, zone_map_info.max_value, field_type)) {
-            zone_map_info.pass_all = true;
-        }
-
-        if (zone_map.has_negative_inf()) {
-            if (FieldType::OLAP_FIELD_TYPE_FLOAT == field_type) {
-                static auto constexpr float_neg_inf = -std::numeric_limits<float>::infinity();
-                zone_map_info.min_value = Field::create_field<TYPE_FLOAT>(float_neg_inf);
-            } else if (FieldType::OLAP_FIELD_TYPE_DOUBLE == field_type) {
-                static auto constexpr double_neg_inf = -std::numeric_limits<double>::infinity();
-                zone_map_info.min_value = Field::create_field<TYPE_DOUBLE>(double_neg_inf);
-            } else {
-                return Status::InternalError("invalid zone map with negative Infinity");
-            }
-        }
-
-        if (zone_map.has_nan()) {
-            if (FieldType::OLAP_FIELD_TYPE_FLOAT == field_type) {
-                static auto constexpr float_nan = std::numeric_limits<float>::quiet_NaN();
-                zone_map_info.max_value = Field::create_field<TYPE_FLOAT>(float_nan);
-            } else if (FieldType::OLAP_FIELD_TYPE_DOUBLE == field_type) {
-                static auto constexpr double_nan = std::numeric_limits<double>::quiet_NaN();
-                zone_map_info.max_value = Field::create_field<TYPE_DOUBLE>(double_nan);
-            } else {
-                return Status::InternalError("invalid zone map with NaN");
-            }
-        } else if (zone_map.has_positive_inf()) {
-            if (FieldType::OLAP_FIELD_TYPE_FLOAT == field_type) {
-                static auto constexpr float_pos_inf = std::numeric_limits<float>::infinity();
-                zone_map_info.max_value = Field::create_field<TYPE_FLOAT>(float_pos_inf);
-            } else if (FieldType::OLAP_FIELD_TYPE_DOUBLE == field_type) {
-                static auto constexpr double_pos_inf = std::numeric_limits<double>::infinity();
-                zone_map_info.max_value = Field::create_field<TYPE_DOUBLE>(double_pos_inf);
-            } else {
-                return Status::InternalError("invalid zone map with positive Infinity");
-            }
-        }
+        return finish_zone_map(zone_map_info, zone_map.max(), field_type);
     }
     return Status::OK();
 }
 
+Status ZoneMap::from_binary_proto(const SegmentZoneMapPB& zone_map, const DataTypePtr& data_type,
+                                  ZoneMap& zone_map_info) {
+    return decode_binary_zone_map(zone_map.flags(), data_type, zone_map.min_value(),
+                                  zone_map.max_value(), nullptr, 0, zone_map_info);
+}
+
+bool ZoneMap::binary_bounds_truncated(const SegmentZoneMapPB& zone_map) {
+    return (zone_map.flags() & FLAG_TRUNCATED) != 0;
+}
+
 template <PrimitiveType Type>
-TypedZoneMapIndexWriter<Type>::TypedZoneMapIndexWriter(DataTypePtr&& data_type)
-        : _data_type(std::move(data_type)) {
+TypedZoneMapIndexWriter<Type>::TypedZoneMapIndexWriter(DataTypePtr&& data_type, bool binary)
+        : _data_type(std::move(data_type)), _binary(binary) {
+    if constexpr (is_string_type(Type)) {
+        if (_binary) {
+            _binary_pages.add_min_offsets(0);
+            _binary_pages.add_max_offsets(0);
+        }
+    }
     _page_zone_map.min_value =
             doris::Field::create_field<Type>(typename PrimitiveTypeTraits<Type>::CppType());
     _page_zone_map.max_value =
@@ -318,8 +498,28 @@ Status TypedZoneMapIndexWriter<Type>::flush() {
         _segment_zone_map.has_nan = true;
     }
 
-    ZoneMapPB zone_map_pb;
     modify_index_before_flush(_page_zone_map);
+    if (_binary) {
+        const auto valid = has_bounds(_page_zone_map);
+        append_binary_bound<Type>(_page_zone_map.min_value, valid,
+                                  *_binary_pages.mutable_min_values());
+        append_binary_bound<Type>(_page_zone_map.max_value, valid,
+                                  *_binary_pages.mutable_max_values());
+        _binary_pages.mutable_flags()->push_back(
+                static_cast<char>(binary_flags<Type>(_page_zone_map)));
+        if constexpr (is_string_type(Type)) {
+            _binary_pages.add_min_offsets(cast_set<uint32_t>(_binary_pages.min_values().size()));
+            _binary_pages.add_max_offsets(cast_set<uint32_t>(_binary_pages.max_values().size()));
+        }
+        _estimated_size = _binary_pages.min_values().size() + _binary_pages.max_values().size() +
+                          _binary_pages.flags().size() +
+                          (_binary_pages.min_offsets_size() + _binary_pages.max_offsets_size()) *
+                                  sizeof(uint32_t);
+        _reset_zone_map(&_page_zone_map);
+        return Status::OK();
+    }
+
+    ZoneMapPB zone_map_pb;
     _page_zone_map.to_proto(&zone_map_pb, _data_type);
     _reset_zone_map(&_page_zone_map);
 
@@ -361,11 +561,83 @@ Status TypedZoneMapIndexWriter<Type>::finish(io::FileWriter* file_writer,
     return writer.finish(meta->mutable_page_zone_maps());
 }
 
+template <PrimitiveType Type>
+Status TypedZoneMapIndexWriter<Type>::finish_binary(io::FileWriter* file_writer,
+                                                    ColumnMetaPB* meta) {
+    DCHECK(_binary);
+    modify_index_before_flush(_segment_zone_map);
+    auto* segment = meta->mutable_segment_zone_map();
+    segment->set_flags(binary_flags<Type>(_segment_zone_map));
+    if (has_bounds(_segment_zone_map)) {
+        append_binary_bound<Type>(_segment_zone_map.min_value, true, *segment->mutable_min_value());
+        append_binary_bound<Type>(_segment_zone_map.max_value, true, *segment->mutable_max_value());
+    }
+
+    if (_binary_pages.flags().empty()) {
+        return Status::OK();
+    }
+    std::string body;
+    if (!_binary_pages.SerializeToString(&body)) {
+        return Status::InternalError("Failed to serialize binary page zone maps");
+    }
+    PageFooterPB footer;
+    footer.set_type(ZONE_MAP_PAGE);
+    footer.set_uncompressed_size(cast_set<uint32_t>(body.size()));
+    PagePointer page;
+    RETURN_IF_ERROR(PageIO::write_page(file_writer, {Slice(body)}, footer, &page));
+    page.to_proto(meta->mutable_page_zone_map());
+    return Status::OK();
+}
+
+Status ZoneMapIndexReader::_load_binary(bool use_page_cache, bool kept_in_memory,
+                                        OlapReaderStatistics* stats, const io::IOContext* io_ctx) {
+    OlapReaderStatistics local_stats;
+    auto context = io_ctx != nullptr ? *io_ctx : io::IOContext {};
+    context.is_index_data = true;
+    auto* stats_ptr = stats != nullptr ? stats : &local_stats;
+    context.file_cache_stats = &stats_ptr->file_cache_stats;
+    PageReadOptions opts(context);
+    opts.type = INDEX_PAGE; // Zone maps share the index page cache.
+    opts.file_reader = _file_reader.get();
+    opts.use_page_cache = use_page_cache;
+    opts.kept_in_memory = kept_in_memory;
+    opts.pre_decode = false;
+    opts.page_pointer = PagePointer(*_binary_page);
+    opts.stats = stats_ptr;
+    PageHandle handle;
+    Slice body;
+    PageFooterPB footer;
+    RETURN_IF_ERROR(PageIO::read_and_decompress_page(opts, &handle, &body, &footer));
+    PageZoneMapPB pages;
+    if (footer.type() != ZONE_MAP_PAGE ||
+        !pages.ParseFromArray(body.data, cast_set<int>(body.size))) {
+        return Status::Corruption("Failed to parse binary page zone maps");
+    }
+
+    std::vector<ZoneMap> zone_maps(pages.flags().size());
+    for (size_t i = 0; i < zone_maps.size(); ++i) {
+        RETURN_IF_ERROR(decode_binary_zone_map(static_cast<uint8_t>(pages.flags()[i]),
+                                               _binary_data_type, pages.min_values(),
+                                               pages.max_values(), &pages, i, zone_maps[i]));
+    }
+    size_t size = zone_maps.capacity() * sizeof(ZoneMap);
+    if (is_string_type(_binary_data_type->get_primitive_type())) {
+        size += pages.min_values().size() + pages.max_values().size();
+    }
+    _page_zone_maps_size = cast_set<int64_t>(size);
+    _binary_zone_maps = std::move(zone_maps);
+    update_metadata_size();
+    return Status::OK();
+}
+
 Status ZoneMapIndexReader::load(bool use_page_cache, bool kept_in_memory,
                                 OlapReaderStatistics* index_load_stats,
                                 const io::IOContext* io_ctx) {
     // TODO yyq: implement a new once flag to avoid status construct.
     return _load_once.call([this, use_page_cache, kept_in_memory, index_load_stats, io_ctx] {
+        if (_binary_page) {
+            return _load_binary(use_page_cache, kept_in_memory, index_load_stats, io_ctx);
+        }
         return _load(use_page_cache, kept_in_memory, std::move(_page_zone_maps_meta),
                      index_load_stats, io_ctx);
     });
@@ -398,7 +670,7 @@ Status ZoneMapIndexReader::_load(bool use_page_cache, bool kept_in_memory,
                                                cast_set<int>(column->get_data_at(0).size))) {
             return Status::Corruption("Failed to parse zone map");
         }
-        _pb_meta_size += _page_zone_maps[i].ByteSizeLong();
+        _page_zone_maps_size += _page_zone_maps[i].ByteSizeLong();
     }
 
     update_metadata_size();
@@ -406,51 +678,27 @@ Status ZoneMapIndexReader::_load(bool use_page_cache, bool kept_in_memory,
 }
 
 int64_t ZoneMapIndexReader::get_metadata_size() const {
-    return sizeof(ZoneMapIndexReader) + _pb_meta_size;
+    return sizeof(ZoneMapIndexReader) + _page_zone_maps_size;
 }
 
 ZoneMapIndexReader::~ZoneMapIndexReader() = default;
-#define APPLY_FOR_PRIMITITYPE(M) \
-    M(TYPE_TINYINT)              \
-    M(TYPE_SMALLINT)             \
-    M(TYPE_INT)                  \
-    M(TYPE_BIGINT)               \
-    M(TYPE_LARGEINT)             \
-    M(TYPE_FLOAT)                \
-    M(TYPE_DOUBLE)               \
-    M(TYPE_CHAR)                 \
-    M(TYPE_DATE)                 \
-    M(TYPE_DATETIME)             \
-    M(TYPE_DATEV2)               \
-    M(TYPE_DATETIMEV2)           \
-    M(TYPE_TIMESTAMP_NS)         \
-    M(TYPE_TIMESTAMPTZ)          \
-    M(TYPE_IPV4)                 \
-    M(TYPE_IPV6)                 \
-    M(TYPE_UUID)                 \
-    M(TYPE_VARCHAR)              \
-    M(TYPE_STRING)               \
-    M(TYPE_DECIMAL32)            \
-    M(TYPE_DECIMAL64)            \
-    M(TYPE_DECIMAL128I)          \
-    M(TYPE_DECIMAL256)
-
 Status ZoneMapIndexWriter::create(DataTypePtr data_type, const TabletColumn* column,
-                                  std::unique_ptr<ZoneMapIndexWriter>& res) {
+                                  std::unique_ptr<ZoneMapIndexWriter>& res, bool binary) {
     switch (column->type()) {
-#define M(NAME)                                                             \
-    case FieldType::OLAP_FIELD_##NAME: {                                    \
-        res.reset(new TypedZoneMapIndexWriter<NAME>(std::move(data_type))); \
-        return Status::OK();                                                \
+#define M(NAME)                                                                              \
+    case FieldType::OLAP_FIELD_##NAME: {                                                     \
+        res = std::make_unique<TypedZoneMapIndexWriter<NAME>>(std::move(data_type), binary); \
+        return Status::OK();                                                                 \
     }
         APPLY_FOR_PRIMITITYPE(M)
 #undef M
     case FieldType::OLAP_FIELD_TYPE_DECIMAL: {
-        res.reset(new TypedZoneMapIndexWriter<TYPE_DECIMALV2>(std::move(data_type)));
+        res = std::make_unique<TypedZoneMapIndexWriter<TYPE_DECIMALV2>>(std::move(data_type),
+                                                                        binary);
         return Status::OK();
     }
     case FieldType::OLAP_FIELD_TYPE_BOOL: {
-        res.reset(new TypedZoneMapIndexWriter<TYPE_BOOLEAN>(std::move(data_type)));
+        res = std::make_unique<TypedZoneMapIndexWriter<TYPE_BOOLEAN>>(std::move(data_type), binary);
         return Status::OK();
     }
     default:

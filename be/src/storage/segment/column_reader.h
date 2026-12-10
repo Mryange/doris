@@ -177,7 +177,11 @@ public:
 
     const EncodingInfo* encoding_info() const { return _encoding_info; }
 
-    virtual bool has_zone_map() const { return _zone_map_index != nullptr; }
+    virtual bool has_zone_map() const {
+        return _segment_zone_map != nullptr || _binary_segment_zone_map != nullptr;
+    }
+    bool has_page_zone_map() const { return _zone_map_index != nullptr; }
+    bool segment_zone_map_has_truncated_bounds() const;
     bool has_bloom_filter_index(bool ngram) const;
     // Check if this column could match `cond' using segment zone map.
     // Since segment zone map is stored in metadata, this function is fast without I/O.
@@ -209,7 +213,7 @@ public:
 
     virtual Status get_segment_zone_map(segment_v2::ZoneMap* zone_map) const;
     Status get_page_zone_maps(const ColumnIteratorOptions& iter_opts,
-                              const std::vector<ZoneMapPB>** zone_maps);
+                              const ZoneMapIndexReader** zone_maps);
     Status get_row_range_for_page(uint32_t page_index, const ColumnIteratorOptions& iter_opts,
                                   RowRange* row_range);
 
@@ -318,6 +322,7 @@ private:
 
     // meta for various column indexes (null if the index is absent)
     std::unique_ptr<ZoneMapPB> _segment_zone_map;
+    std::unique_ptr<SegmentZoneMapPB> _binary_segment_zone_map;
 
     mutable std::shared_mutex _load_index_lock;
     std::unique_ptr<ZoneMapIndexReader> _zone_map_index;

@@ -42,6 +42,7 @@
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
 #include "storage/olap_common.h"
+#include "storage/olap_define.h"
 #include "storage/predicate/comparison_predicate.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/tablet/tablet_schema_helper.h"
@@ -706,6 +707,91 @@ TEST_F(ColumnZoneMapTest, NormalTestIntPage) {
 
     EXPECT_EQ(true, zone_maps[2].has_null());
     EXPECT_EQ(false, zone_maps[2].has_not_null());
+}
+
+TEST_F(ColumnZoneMapTest, V4BinaryStringPages) {
+    const auto path = kTestDir + "/v4_strings";
+    TabletColumn column;
+    column.set_type(FieldType::OLAP_FIELD_TYPE_VARCHAR);
+    auto type = DataTypeFactory::instance().create_data_type(TYPE_VARCHAR, false);
+    std::unique_ptr<ZoneMapIndexWriter> writer;
+    ASSERT_TRUE(ZoneMapIndexWriter::create(type, &column, writer, true).ok());
+
+    const std::string binary_value("a\0b", 3);
+    const StringRef strings[] = {StringRef("", 0), StringRef(binary_value)};
+    writer->add_values(reinterpret_cast<const uint8_t*>(strings), 2);
+    ASSERT_TRUE(writer->flush().ok());
+    writer->add_nulls(3);
+    ASSERT_TRUE(writer->flush().ok());
+    std::string long_value(MAX_ZONE_MAP_INDEX_SIZE + 1, 'z');
+    const StringRef long_string(long_value);
+    writer->add_values(reinterpret_cast<const uint8_t*>(&long_string), 1);
+    ASSERT_TRUE(writer->flush().ok());
+
+    ColumnMetaPB meta;
+    io::FileWriterPtr file;
+    auto fs = io::global_local_filesystem();
+    ASSERT_TRUE(fs->create_file(path, &file).ok());
+    ASSERT_TRUE(writer->finish_binary(file.get(), &meta).ok());
+    ASSERT_TRUE(file->close().ok());
+    ASSERT_TRUE(ZoneMap::binary_bounds_truncated(meta.segment_zone_map()));
+
+    io::FileReaderSPtr reader;
+    ASSERT_TRUE(fs->open_file(path, &reader).ok());
+    ZoneMapIndexReader zonemaps(reader, meta.page_zone_map(), type);
+    ASSERT_TRUE(zonemaps.load(false, false).ok());
+    ASSERT_EQ(3, zonemaps.num_pages());
+
+    const auto& short_page = zonemaps.get_zone_map(0);
+    EXPECT_TRUE(short_page.has_not_null);
+    EXPECT_FALSE(short_page.has_null);
+    EXPECT_TRUE(short_page.min_value.as_string_view().empty());
+    EXPECT_EQ(binary_value, short_page.max_value.as_string_view());
+
+    const auto& null_page = zonemaps.get_zone_map(1);
+    EXPECT_FALSE(null_page.has_not_null);
+    EXPECT_TRUE(null_page.has_null);
+
+    const auto& truncated_page = zonemaps.get_zone_map(2);
+    EXPECT_TRUE(truncated_page.has_not_null);
+    EXPECT_LT(truncated_page.min_value.as_string_view(), long_value);
+    EXPECT_GT(truncated_page.max_value.as_string_view(), long_value);
+}
+
+TEST_F(ColumnZoneMapTest, V4BinaryFloatPages) {
+    const auto path = kTestDir + "/v4_float";
+    TabletColumn column;
+    column.set_type(FieldType::OLAP_FIELD_TYPE_DOUBLE);
+    auto type = DataTypeFactory::instance().create_data_type(TYPE_DOUBLE, false);
+    std::unique_ptr<ZoneMapIndexWriter> writer;
+    ASSERT_TRUE(ZoneMapIndexWriter::create(type, &column, writer, true).ok());
+    const double values[] = {-std::numeric_limits<double>::infinity(), 12.25,
+                             std::numeric_limits<double>::infinity(),
+                             std::numeric_limits<double>::quiet_NaN()};
+    writer->add_values(reinterpret_cast<const uint8_t*>(values), 4);
+    ASSERT_TRUE(writer->flush().ok());
+    writer->add_values(reinterpret_cast<const uint8_t*>(values + 2), 1);
+    ASSERT_TRUE(writer->flush().ok());
+
+    ColumnMetaPB meta;
+    io::FileWriterPtr file;
+    auto fs = io::global_local_filesystem();
+    ASSERT_TRUE(fs->create_file(path, &file).ok());
+    ASSERT_TRUE(writer->finish_binary(file.get(), &meta).ok());
+    ASSERT_TRUE(file->close().ok());
+    io::FileReaderSPtr reader;
+    ASSERT_TRUE(fs->open_file(path, &reader).ok());
+    ZoneMapIndexReader zonemaps(reader, meta.page_zone_map(), type);
+    ASSERT_TRUE(zonemaps.load(false, false).ok());
+    ASSERT_EQ(2, zonemaps.num_pages());
+
+    const auto& page = zonemaps.get_zone_map(0);
+    EXPECT_FALSE(page.pass_all);
+    EXPECT_TRUE(page.has_nan);
+    EXPECT_TRUE(page.has_positive_inf);
+    EXPECT_EQ(values[0], page.min_value.get<TYPE_DOUBLE>());
+    EXPECT_TRUE(page.max_value.is_nan());
+    EXPECT_TRUE(zonemaps.get_zone_map(1).pass_all);
 }
 
 TEST_F(ColumnZoneMapTest, UuidPage) {
