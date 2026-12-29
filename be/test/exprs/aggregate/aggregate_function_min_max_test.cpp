@@ -19,6 +19,7 @@
 
 #include <gtest/gtest.h>
 
+#include <memory>
 #include <string>
 
 #include "agent/be_exec_version_manager.h"
@@ -28,6 +29,7 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/string_buffer.hpp"
+#include "exprs/aggregate/aggregate_function_sort.h"
 
 namespace doris {
 
@@ -229,6 +231,65 @@ TEST_F(SingleValueDataStringTest, LargeStringRealloc) {
     std::string s2(SingleValueDataString::MAX_SMALL_STRING_SIZE + 200, 'B');
     set_value(data, s2);
     ASSERT_EQ(get_value(data), s2);
+}
+
+TEST_F(SingleValueDataStringTest, ArenaOwnsWinnersAndReusesCapacity) {
+    SingleValueDataString state;
+    auto merge = [&](const std::string& value) {
+        auto states = ColumnString::create();
+        BufferWritable writer(*states);
+        writer.write_binary(static_cast<Int32>(value.size()));
+        writer.write(value.data(), value.size());
+        writer.commit();
+        BufferReadable reader(states->get_data_at(0));
+        state.merge_serialized<true>(reader, arena);
+    };
+    merge(std::string(48, 'z'));
+    EXPECT_EQ(arena.used_size(), 0);
+    merge(std::string(60, 'y'));
+    const auto allocated = arena.used_size();
+    EXPECT_EQ(allocated, 64);
+    merge(std::string(256, 'z'));
+    merge("x");
+    merge(std::string(55, 'w'));
+    EXPECT_EQ(arena.used_size(), allocated);
+
+    auto result = ColumnString::create();
+    state.insert_result_into(*result);
+    EXPECT_EQ(result->get_data_at(0).to_string(), std::string(55, 'w'));
+    state.reset();
+    EXPECT_FALSE(state.has());
+    merge(std::string(49, 'z'));
+    EXPECT_EQ(arena.used_size(), allocated);
+    state.insert_result_into(*result);
+    EXPECT_EQ(result->get_data_at(1).to_string(), std::string(49, 'z'));
+    state.reset();
+    merge(std::string(65, 'z'));
+    EXPECT_EQ(arena.used_size(), allocated + 128);
+    EXPECT_EQ(get_value(state), std::string(65, 'z'));
+}
+
+TEST_F(SingleValueDataStringTest, OrderedMinimumSurvivesRepeatedResults) {
+    auto type = std::make_shared<DataTypeString>();
+    using Min = AggregateFunctionsSingleValue<AggregateFunctionMinData<SingleValueDataString>>;
+    auto minimum = std::make_shared<Min>(DataTypes {type});
+    SortDescription order {SortColumnDescription(1, 1, 1)};
+    auto sorted = transform_to_sort_agg_function(minimum, {type, type}, order, nullptr);
+    AggregateFunctionGuard state(sorted.get());
+    auto values = ColumnString::create();
+    const std::string first(512, 'a');
+    const std::string second(512, 'b');
+    values->insert_data(first.data(), first.size());
+    values->insert_data(second.data(), second.size());
+    const IColumn* columns[] = {values.get(), values.get()};
+    auto result = ColumnString::create();
+    sorted->add(state.data(), columns, 0, arena);
+    sorted->insert_result_into(state.data(), *result);
+    sorted->add(state.data(), columns, 1, arena);
+    sorted->insert_result_into(state.data(), *result);
+    ASSERT_EQ(result->size(), 2);
+    EXPECT_EQ(result->get_data_at(0).to_string(), first);
+    EXPECT_EQ(result->get_data_at(1).to_string(), first);
 }
 
 TEST_F(SingleValueDataStringTest, SizeStaticAssert) {

@@ -64,8 +64,11 @@ static constexpr int32_t BLOCK_SIZE_CHECK_INTERVAL_ROWS = 64;
 
 BlockReader::~BlockReader() {
     for (int i = 0; i < _agg_functions.size(); ++i) {
-        _agg_functions[i]->destroy(_agg_places[i]);
-        delete[] _agg_places[i];
+        // A failed recreation has already released its slot.
+        if (_agg_places[i]) {
+            _agg_functions[i]->destroy(_agg_places[i]);
+            delete[] _agg_places[i];
+        }
     }
 }
 
@@ -943,8 +946,13 @@ void BlockReader::_update_agg_value(MutableColumns& columns, int begin, int end,
 
         if (is_close) {
             function->insert_result_into(place, *columns[idx]);
-            // reset aggregate data
-            function->reset(place);
+            // A logical reset may retain a long string from the group arena.
+            // Recreate the state in the same slot before clearing that arena.
+            function->destroy(place);
+            SAFE_CREATE(function->create(place), {
+                delete[] place;
+                _agg_places[i] = nullptr;
+            });
         }
     }
     if (is_close) {

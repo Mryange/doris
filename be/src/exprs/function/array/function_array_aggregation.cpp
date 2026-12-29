@@ -222,8 +222,8 @@ struct ArrayAggregateImpl {
         assert_cast<ColumnNullable&>(res_column->assert_mutable_ref()).reserve(offsets.size());
 
         auto function = Function::create(type, {.is_window_function = false, .column_names = {}});
-        auto guard = AggregateFunctionGuard(function.get());
         Arena arena;
+        auto guard = AggregateFunctionGuard(function.get());
         auto nullable_column = make_nullable(data->get_ptr());
         const IColumn* columns[] = {nullable_column.get()};
         function->check_input_columns_type(columns);
@@ -449,8 +449,8 @@ struct ArrayAggregateImplDecimalV3<operation, ResultType> {
 
         auto function = Function::create(type, result_type,
                                          {.is_window_function = false, .column_names = {}});
-        auto guard = AggregateFunctionGuard(function.get());
         Arena arena;
+        auto guard = AggregateFunctionGuard(function.get());
         auto nullable_column = make_nullable(data->get_ptr());
         const IColumn* columns[] = {nullable_column.get()};
         function->check_input_columns_type(columns);

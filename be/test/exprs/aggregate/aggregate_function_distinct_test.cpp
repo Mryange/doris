@@ -239,6 +239,16 @@ TEST_P(DistinctMergeDispatchTest, GenericStringStateOwnsKeysAfterInputBufferIsRe
     auto result = type->create_column();
     aggregate->insert_result_into(destination.data(), *result);
     EXPECT_EQ(result->get_data_at(0).to_string(), first);
+
+    // A growing window keeps its nested minimum between result insertions.
+    auto later = ColumnHelper::create_column<DataTypeString>({second});
+    add_column(*aggregate, destination.data(), *later, arena);
+    aggregate->insert_result_into(destination.data(), *result);
+    EXPECT_EQ(result->get_data_at(1).to_string(), first);
+    aggregate->reset(destination.data());
+    add_column(*aggregate, destination.data(), *later, arena);
+    aggregate->insert_result_into(destination.data(), *result);
+    EXPECT_EQ(result->get_data_at(2).to_string(), second);
 }
 
 INSTANTIATE_TEST_SUITE_P(NullImplementations, DistinctMergeDispatchTest, testing::Bool());

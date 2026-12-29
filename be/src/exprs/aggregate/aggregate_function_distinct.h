@@ -28,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/arena.h"
 #include "core/assert_cast.h"
 #include "core/column/column.h"
 #include "core/data_type/data_type.h"
@@ -36,7 +37,6 @@
 #include "exprs/aggregate/aggregate_function.h"
 
 namespace doris {
-class Arena;
 class BufferReadable;
 class BufferWritable;
 template <PrimitiveType>
@@ -144,6 +144,9 @@ struct AggregateFunctionDistinctGenericData {
                                          doris::flat_hash_set<StringRef, StringRefHash>>;
     using Self = AggregateFunctionDistinctGenericData;
     Container data;
+    // A window can read the nested string minimum again after emitting a result.
+    // Keep its allocations with this group, independent of the parallel sink arenas.
+    Arena nested_arena {128};
 
     void clear() { data.clear(); }
 
@@ -344,10 +347,18 @@ public:
         }
 
         assert(!arguments.empty());
-        Arena arena;
-        nested_func->add_batch_single_place(arguments[0]->size(), get_nested_place(place),
-                                            arguments_raw.data(), arena);
-        nested_func->insert_result_into(get_nested_place(place), to);
+        auto add_arguments = [&](Arena& arena) {
+            nested_func->add_batch_single_place(arguments[0]->size(), get_nested_place(place),
+                                                arguments_raw.data(), arena);
+            nested_func->insert_result_into(get_nested_place(place), to);
+        };
+        if constexpr (std::is_base_of_v<AggregateFunctionDistinctGenericData<stable>,
+                                        Data<stable>>) {
+            add_arguments(this->data(place).nested_arena);
+        } else {
+            Arena arena;
+            add_arguments(arena);
+        }
         // for distinct agg function, the real calculate is add_batch_single_place at last step of insert_result_into function.
         // but with distinct agg and over() window function together, the result will be inserted into many times with different rows
         // so we need to clear the data, thus not to affect the next insert_result_into
@@ -370,8 +381,8 @@ public:
     }
 
     void destroy(AggregateDataPtr __restrict place) const noexcept override {
-        this->data(place).~Data<stable>();
         nested_func->destroy(get_nested_place(place));
+        this->data(place).~Data<stable>();
     }
 
     String get_name() const override { return nested_func->get_name() + "Distinct"; }

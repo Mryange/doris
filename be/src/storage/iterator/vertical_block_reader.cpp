@@ -52,8 +52,11 @@ uint64_t VerticalBlockReader::nextId = 1;
 
 VerticalBlockReader::~VerticalBlockReader() {
     for (int i = 0; i < _agg_functions.size(); ++i) {
-        _agg_functions[i]->destroy(_agg_places[i]);
-        delete[] _agg_places[i];
+        // A failed recreation has already released its slot.
+        if (_agg_places[i]) {
+            _agg_functions[i]->destroy(_agg_places[i]);
+            delete[] _agg_places[i];
+        }
     }
 }
 
@@ -410,8 +413,13 @@ void VerticalBlockReader::_update_agg_value(MutableColumns& columns, int begin, 
 
         if (is_close) {
             function->insert_result_into(place, *columns[idx]);
-            // reset aggregate data
-            function->reset(place);
+            // A logical reset may retain a long string from the group arena.
+            // Recreate the state in the same slot before clearing that arena.
+            function->destroy(place);
+            SAFE_CREATE(function->create(place), {
+                delete[] place;
+                _agg_places[idx] = nullptr;
+            });
         }
     }
     if (is_close) {

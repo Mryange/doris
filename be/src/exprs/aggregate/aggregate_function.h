@@ -128,7 +128,8 @@ public:
     virtual void destroy_vec(AggregateDataPtr __restrict place,
                              const size_t num_rows) const noexcept = 0;
 
-    /// Reset aggregation state
+    /// Reset the logical value. A state can reuse its arena buffers after reset.
+    /// Destroy the state before reclaiming the arena.
     virtual void reset(AggregateDataPtr place) const = 0;
 
     /// Indicates that the aggregate state can be safely zero-initialized (memset to 0) instead of

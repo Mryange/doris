@@ -25,6 +25,7 @@
 #pragma clang diagnostic ignored "-Wkeyword-macro"
 #endif
 #include "storage/iterator/block_reader.h"
+#include "storage/iterator/vertical_block_reader.h"
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #endif
@@ -32,14 +33,17 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "agent/be_exec_version_manager.h"
 #include "common/config.h"
 #include "core/assert_cast.h"
 #include "core/block/block.h"
+#include "core/column/column_string.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_string.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
 
 namespace doris {
@@ -121,6 +125,53 @@ protected:
 
     bool _saved_enable_adaptive = false;
 };
+
+template <typename Reader>
+void check_string_min_across_groups(Reader& reader) {
+    auto type = std::make_shared<DataTypeString>();
+    auto fn = AggregateFunctionSimpleFactory::instance().get(
+            "min_reader", {type}, type, false, BeExecVersionManager::get_newest_version(),
+            {.column_names = {}});
+    ASSERT_NE(fn, nullptr);
+    auto* place = new char[fn->size_of_data()];
+    fn->create(place);
+    reader._agg_functions.push_back(fn);
+    reader._agg_places.push_back(place);
+    auto input = ColumnString::create();
+    for (char c : {'z', 'a', 'y', 'x'}) {
+        std::string value(60, c);
+        input->insert_data(value.data(), value.size());
+    }
+    reader._stored_data_columns.push_back(std::move(input));
+    reader._stored_has_null_tag.assign(1, false);
+    MutableColumns result;
+    result.emplace_back(ColumnString::create());
+
+    reader._update_agg_value(result, 0, 0, false);
+    reader._update_agg_value(result, 1, 1, true);
+    ASSERT_EQ(result[0]->size(), 1);
+    EXPECT_EQ(result[0]->get_data_at(0).to_string(), std::string(60, 'a'));
+
+    // Another column may now own the buffer that held the previous minimum.
+    const std::string marker(64, '#');
+    const char* reused = reader._arena.insert(marker.data(), marker.size());
+    reader._update_agg_value(result, 2, 2, false);
+    EXPECT_EQ(std::string(reused, marker.size()), marker);
+    reader._update_agg_value(result, 3, 3, true);
+    ASSERT_EQ(result[0]->size(), 2);
+    EXPECT_EQ(result[0]->get_data_at(1).to_string(), std::string(60, 'x'));
+}
+
+TEST_F(BlockReaderAggFlushTest, StringMinDoesNotReuseClearedArena) {
+    BlockReader reader;
+    reader._agg_columns_idx = {0};
+    check_string_min_across_groups(reader);
+}
+
+TEST_F(BlockReaderAggFlushTest, VerticalStringMinDoesNotReuseClearedArena) {
+    VerticalBlockReader reader(nullptr);
+    check_string_min_across_groups(reader);
+}
 
 // Sanity baseline: a single group whose size is below batch_max_rows triggers
 // no mid-group flush. Verifies the test fixture itself is wired correctly.

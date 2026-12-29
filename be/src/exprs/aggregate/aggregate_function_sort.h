@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/arena.h"
 #include "core/block/block.h"
 #include "core/block/column_with_type_and_name.h"
 #include "core/column/column.h"
@@ -37,7 +38,6 @@
 #include "runtime/runtime_state.h"
 
 namespace doris {
-class Arena;
 class BufferReadable;
 class BufferWritable;
 } // namespace doris
@@ -50,6 +50,8 @@ struct AggregateFunctionSortData {
     // a hot path. Keep the long-lived state as MutableBlock and only materialize temporary Block
     // views for APIs that require immutable Block input.
     MutableBlock block;
+    // The nested state survives insert_result_into and may still reference this arena.
+    Arena nested_arena {128};
 
     // The construct only support the template compiler, useless
     AggregateFunctionSortData() : sort_desc() {};
@@ -192,7 +194,6 @@ public:
     void insert_result_into(ConstAggregateDataPtr targetplace, IColumn& to) const override {
         // place is essentially an AggregateDataPtr, passed as a ConstAggregateDataPtr.
         auto* place = const_cast<AggregateDataPtr>(targetplace);
-        Arena arena;
         if (!this->data(place).block.empty()) {
             this->data(place).sort();
 
@@ -204,7 +205,7 @@ public:
 
             _nested_func->add_batch_single_place(arguments_nested[0]->size(),
                                                  get_nested_place(place), arguments_nested.data(),
-                                                 arena);
+                                                 this->data(place).nested_arena);
         }
 
         _nested_func->insert_result_into(get_nested_place(place), to);
@@ -229,8 +230,8 @@ public:
     }
 
     void destroy(AggregateDataPtr __restrict place) const noexcept override {
-        this->data(place).~Data();
         _nested_func->destroy(get_nested_place(place));
+        this->data(place).~Data();
     }
 
     String get_name() const override { return _nested_func->get_name() + "Sort"; }

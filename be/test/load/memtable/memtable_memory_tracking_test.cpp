@@ -317,7 +317,7 @@ struct TestStringMinData : AggregateFunctionMinData<SingleValueDataString> {
             const auto old_probability = config::mem_alloc_fault_probability;
             Defer restore {[&]() { config::mem_alloc_fault_probability = old_probability; }};
             config::mem_alloc_fault_probability = 1.0;
-            // Exercise the native MIN state's allocation of its owning string buffer.
+            // Force the arena to grow under fault injection when adding the long value.
             Base::change_if_better(column, row_num, arena);
         } else {
             Base::change_if_better(column, row_num, arena);
@@ -440,7 +440,7 @@ protected:
         auto columns = _input.mutate_columns_scoped();
         int32_t key = 1;
         columns.mutable_columns()[0]->insert_data(reinterpret_cast<const char*>(&key), 0);
-        const std::string value(1024, 'v');
+        const std::string value(16384, 'v');
         columns.mutable_columns()[1]->insert_data(value.data(), value.size());
         columns.mutable_columns()[2]->insert_data(value.data(), value.size());
         _rows.row_idxs = {0};
