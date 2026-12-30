@@ -136,8 +136,8 @@ public class PipelineExecutionTaskBuilder {
                         boolean needsCapability = FileScanEncryptionGuard.checkFragments(kv.getValue(),
                                 () -> NativeFileEncryptionSupport.supported(((BackendWorker) kv.getKey()).getBackend()),
                                 isInternalWorker(kv.getKey()));
-                        ByteString serializeString =
-                                new TFastSerializer(1024, new Factory()).serialize(kv.getValue());
+                        ByteString serializeString = TFastSerializer.serializeOnce(
+                                kv.getValue(), 1024, new Factory());
                         return Pair.of(kv.getKey(), new SerializedFragments(serializeString, needsCapability));
                     } catch (Throwable t) {
                         throw new IllegalStateException(t.getMessage(), t);
